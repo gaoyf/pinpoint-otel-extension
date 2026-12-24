@@ -25,7 +25,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # JDK 8 runs the tests (the pom's test-jdk8 profile picks it up from JAVA_8_HOME);
+      # JDK 8 runs the tests (the pom's test-jdk8 profile picks it up from JAVA_8_HOME).
+      # Keep the Java 8 runtime check separate from the JDK 17/21 build matrix;
       # the matrix JDK builds the project. The last entry becomes JAVA_HOME.
       - uses: actions/setup-java@v4
         with:
