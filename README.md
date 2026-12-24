@@ -32,6 +32,27 @@ left untouched: their trace state is what arrived with the request or message, a
 entry, if any, names the caller — that is what the Pinpoint collector reads off the exported
 span to draw the caller → callee edge.
 
+### Native Pinpoint caller → OpenTelemetry HTTP server (experimental)
+
+For an OpenTelemetry Java agent receiving HTTP requests from a native Pinpoint agent, enable
+capture of the three native request headers:
+
+```sh
+-Dotel.instrumentation.http.server.capture-request-headers=Pinpoint-TraceID,Pinpoint-SpanID,Pinpoint-pSpanID
+```
+
+The HTTP server instrumentation captures these headers as initial span attributes. The sampler
+validates the values and copies the tuple to `pinpoint.native.transactionId`,
+`pinpoint.native.parentSpanId`, and `pinpoint.native.spanId`. It does not replace the W3C
+trace ID, span ID, parent ID, or tracestate. This gives the Pinpoint collector enough information
+to index the native caller-to-OTel server association.
+
+This capture option is experimental in the OTel Java agent. This extension-side change alone does
+not make the association visible in Pinpoint Web: the matching Pinpoint collector and Web changes
+must also be deployed. The current implementation covers HTTP server instrumentations that use
+the OTel HTTP semantic-convention header extractor; gRPC metadata and non-HTTP RPC carriers are
+not covered by this path.
+
 ## Usage
 
 ```sh

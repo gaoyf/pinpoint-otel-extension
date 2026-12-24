@@ -35,24 +35,17 @@ import java.util.List;
  * collector can recover the upstream service / application / type.
  *
  * <p>The entry names <em>this</em> process, so it belongs on the spans that leave it
- * (CLIENT, PRODUCER, and the INTERNAL / root spans in between), never on a SERVER or
- * CONSUMER span. Those are the spans the collector reads the parent application from:
- * their trace state must be what arrived with the request or message — the caller's
- * {@code pp} entry, or nothing — and never this process's identity, or the collector
- * records the receiver as its own parent and draws a self edge. The rule is by kind
- * alone, not by whether the parent is remote: messaging instrumentations create
- * CONSUMER spans under a local parent (the Kafka "receive" span with receive
- * telemetry on), and an entry written there is inherited by the "process" span the
- * collector stores. Skipping SERVER / CONSUMER spans loses nothing downstream,
- * because every outgoing call gets its own CLIENT / PRODUCER span, and that span
- * writes the entry the propagator then injects. The same rule the native Pinpoint
- * agent follows: the parent identity travels on the request and is never mixed with
- * the receiver's own.</p>
+ * (CLIENT, PRODUCER, and INTERNAL spans), never on a SERVER or CONSUMER span. Those are
+ * the spans the collector reads the parent application from: their trace state must be
+ * what arrived with the request or message — the caller's {@code pp} entry, or nothing —
+ * and never this process's identity, or the collector records the receiver as its own
+ * parent and draws a self edge.</p>
  *
- * <p>The delegate's {@link SamplingDecision} is preserved unchanged — this sampler
- * only enriches the trace state. Even on a {@code DROP} decision, the tracestate is
- * still updated so that if a subsequent hop re-samples, the Pinpoint context is
- * still carried.</p>
+ * <p>For HTTP SERVER spans, the OpenTelemetry HTTP instrumentation can capture the
+ * Pinpoint native request headers as initial span attributes. The sampler sees those
+ * attributes before the span is created and copies a validated native context tuple to
+ * {@code pinpoint.native.*} span attributes. The collector can then index the native
+ * caller-to-server association without changing the W3C trace id or parent id.</p>
  */
 public final class PinpointTraceStateSampler implements Sampler {
 
@@ -85,6 +78,11 @@ public final class PinpointTraceStateSampler implements Sampler {
                 parentContext, traceId, name, spanKind, attributes, parentLinks);
         if (isEntrySpan(spanKind)) {
             // Receiving side of a call or message: leave the incoming trace state untouched.
+            // A native HTTP caller is the exception only in that its identity is copied to
+            // dedicated span attributes; the W3C trace state and sampling decision stay intact.
+            if (spanKind == SpanKind.SERVER) {
+                return addNativeTraceContext(delegateResult, attributes);
+            }
             return delegateResult;
         }
         final TraceState parentTs = Span.fromContext(parentContext).getSpanContext().getTraceState();
@@ -114,6 +112,36 @@ public final class PinpointTraceStateSampler implements Sampler {
             @Override
             public TraceState getUpdatedTraceState(TraceState parentTraceState) {
                 return updated;
+            }
+        };
+    }
+
+    private static SamplingResult addNativeTraceContext(SamplingResult delegateResult, Attributes attributes) {
+        final NativeTraceContext nativeTraceContext =
+                NativeTraceContext.fromHttpRequestAttributes(attributes);
+        if (nativeTraceContext == null) {
+            return delegateResult;
+        }
+
+        final Attributes enriched = Attributes.builder()
+                .putAll(delegateResult.getAttributes())
+                .putAll(nativeTraceContext.toSpanAttributes())
+                .build();
+
+        return new SamplingResult() {
+            @Override
+            public SamplingDecision getDecision() {
+                return delegateResult.getDecision();
+            }
+
+            @Override
+            public Attributes getAttributes() {
+                return enriched;
+            }
+
+            @Override
+            public TraceState getUpdatedTraceState(TraceState parentTraceState) {
+                return delegateResult.getUpdatedTraceState(parentTraceState);
             }
         };
     }

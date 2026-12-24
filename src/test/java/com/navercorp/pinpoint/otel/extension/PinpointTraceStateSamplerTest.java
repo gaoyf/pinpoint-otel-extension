@@ -16,6 +16,7 @@
 
 package com.navercorp.pinpoint.otel.extension;
 
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanContext;
@@ -29,6 +30,7 @@ import io.opentelemetry.sdk.trace.samplers.SamplingDecision;
 import io.opentelemetry.sdk.trace.samplers.SamplingResult;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -39,10 +41,28 @@ class PinpointTraceStateSamplerTest {
 
     private static final String TRACE_ID = "0102030405060708090a0b0c0d0e0f10";
 
+    private static final AttributeKey<String> NATIVE_TRANSACTION_ID =
+            AttributeKey.stringKey(NativeTraceContext.ATTRIBUTE_TRANSACTION_ID);
+    private static final AttributeKey<Long> NATIVE_SPAN_ID =
+            AttributeKey.longKey(NativeTraceContext.ATTRIBUTE_SPAN_ID);
+    private static final AttributeKey<Long> NATIVE_PARENT_SPAN_ID =
+            AttributeKey.longKey(NativeTraceContext.ATTRIBUTE_PARENT_SPAN_ID);
+
     private static SamplingResult invoke(Sampler sampler) {
         return sampler.shouldSample(
                 Context.root(), TRACE_ID, "name",
                 SpanKind.CLIENT, Attributes.empty(), Collections.emptyList());
+    }
+
+    private static Attributes nativeHttpHeaders() {
+        return Attributes.builder()
+                .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-traceid"),
+                        Collections.singletonList("native-agent^1700000000000^17"))
+                .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-spanid"),
+                        Collections.singletonList("-9223372036854775807"))
+                .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-pspanid"),
+                        Collections.singletonList("9223372036854775806"))
+                .build();
     }
 
     @Test
@@ -73,9 +93,6 @@ class PinpointTraceStateSamplerTest {
 
     @Test
     void shouldSample_preservesExistingOtherVendorEntries() {
-        // When the parent context already carried e.g. dd= / nr=, those must be retained.
-        // We simulate this by hand-crafting the TraceState the wrapped sampler would have
-        // observed — the production W3C propagator extracts these from incoming headers.
         TraceState parentTs = TraceState.builder()
                 .put("dd", "s:1")
                 .put("nr", "opaque")
@@ -88,15 +105,11 @@ class PinpointTraceStateSamplerTest {
                         Attributes.empty(), Collections.emptyList())
                 .getUpdatedTraceState(parentTs);
 
-        // pp= is added; dd / nr remain readable.
         assertThat(updated.get("pp")).isEqualTo("svc:my-svc;app:my-app;type:1010");
     }
 
     @Test
     void shouldSample_preservesDelegateTraceStateUpdates() {
-        // Regression: the pp entry was layered on the *parent* trace state, silently
-        // discarding entries the delegate itself wrote (e.g. a consistent-probability
-        // sampler recording its ot=th:... threshold).
         Sampler otWritingDelegate = new Sampler() {
             @Override
             public SamplingResult shouldSample(Context parentContext, String traceId, String name,
@@ -169,20 +182,14 @@ class PinpointTraceStateSamplerTest {
                 .contains("svc:my-svc;app:my-app;type:1010");
     }
 
-    // -----------------------------------------------------------------------
-    // Receiving side of a remote call: the caller's tracestate must survive
-    // -----------------------------------------------------------------------
-
     private static final String CALLER_PP = "svc:caller-team;app:caller-api;type:1010";
 
-    /** The context the W3C propagator produces on the callee from incoming traceparent/tracestate. */
     private static Context remoteParent(TraceState traceState) {
         SpanContext remote = SpanContext.createFromRemoteParent(
                 TRACE_ID, "00f067aa0ba902b7", TraceFlags.getSampled(), traceState);
         return Context.root().with(Span.wrap(remote));
     }
 
-    /** A span of this process (e.g. the SERVER span) as the parent of a local child. */
     private static Context localParent(TraceState traceState) {
         SpanContext local = SpanContext.create(
                 TRACE_ID, "00f067aa0ba902b8", TraceFlags.getSampled(), traceState);
@@ -201,24 +208,50 @@ class PinpointTraceStateSamplerTest {
         SamplingResult result = sampler.shouldSample(parent, TRACE_ID, "GET /order", SpanKind.SERVER,
                 Attributes.empty(), Collections.emptyList());
 
-        // The exported SERVER span carries the caller's identity, which is what the collector
-        // reads to attach the parent application. Our own pp must not replace it.
         assertThat(traceStateOf(result, parent).get("pp")).isEqualTo(CALLER_PP);
         assertThat(traceStateOf(result, parent).get("dd")).isEqualTo("s:1");
         assertThat(result.getDecision()).isEqualTo(SamplingDecision.RECORD_AND_SAMPLE);
     }
 
     @Test
-    void remoteServerSpan_withoutIncomingPp_addsNothing() {
-        // Caller without the extension: the collector then has no parent to record, which is
-        // correct — inventing our own identity there would draw a self edge.
+    void remoteServerSpan_withNativeHeadersAddsLinkAttributesWithoutChangingTraceState() {
+        Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
+        Context parent = remoteParent(TraceState.builder().put("pp", CALLER_PP).put("dd", "s:1").build());
+
+        SamplingResult result = sampler.shouldSample(parent, TRACE_ID, "GET /order", SpanKind.SERVER,
+                nativeHttpHeaders(), Collections.emptyList());
+
+        assertThat(result.getDecision()).isEqualTo(SamplingDecision.RECORD_AND_SAMPLE);
+        assertThat(result.getAttributes().get(NATIVE_TRANSACTION_ID))
+                .isEqualTo("native-agent^1700000000000^17");
+        assertThat(result.getAttributes().get(NATIVE_SPAN_ID)).isEqualTo(-9223372036854775807L);
+        assertThat(result.getAttributes().get(NATIVE_PARENT_SPAN_ID)).isEqualTo(9223372036854775806L);
+        assertThat(traceStateOf(result, parent).get("pp")).isEqualTo(CALLER_PP);
+        assertThat(traceStateOf(result, parent).get("dd")).isEqualTo("s:1");
+    }
+
+    @Test
+    void serverSpan_withoutNativeHeadersDoesNotAddNativeAttributes() {
         Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
         Context parent = remoteParent(TraceState.getDefault());
 
         SamplingResult result = sampler.shouldSample(parent, TRACE_ID, "GET /order", SpanKind.SERVER,
                 Attributes.empty(), Collections.emptyList());
 
-        assertThat(traceStateOf(result, parent).get("pp")).isNull();
+        assertThat(result.getAttributes().get(NATIVE_TRANSACTION_ID)).isNull();
+        assertThat(result.getAttributes().get(NATIVE_SPAN_ID)).isNull();
+        assertThat(result.getAttributes().get(NATIVE_PARENT_SPAN_ID)).isNull();
+    }
+
+    @Test
+    void consumerSpan_doesNotInterpretHttpHeadersAsNativeContext() {
+        Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
+        Context parent = remoteParent(TraceState.getDefault());
+
+        SamplingResult result = sampler.shouldSample(parent, TRACE_ID, "orders process", SpanKind.CONSUMER,
+                nativeHttpHeaders(), Collections.emptyList());
+
+        assertThat(result.getAttributes().get(NATIVE_TRANSACTION_ID)).isNull();
     }
 
     @Test
@@ -234,8 +267,6 @@ class PinpointTraceStateSamplerTest {
 
     @Test
     void localClientSpan_replacesTheCallersPpWithOurOwn() {
-        // The CLIENT span under our SERVER span is what the propagator injects downstream: it
-        // must name this process, so the next hop records us as its parent.
         Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
         Context parent = localParent(TraceState.builder().put("pp", CALLER_PP).put("dd", "s:1").build());
 
@@ -248,9 +279,6 @@ class PinpointTraceStateSamplerTest {
 
     @Test
     void localServerSpan_getsNoPpEither() {
-        // The rule is by kind: even a SERVER span under a local parent carries nothing of ours.
-        // The collector reads the parent application from SERVER spans, so an entry written here
-        // would name this process as its own parent.
         Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
         Context parent = localParent(TraceState.getDefault());
 
@@ -262,8 +290,6 @@ class PinpointTraceStateSamplerTest {
 
     @Test
     void rootServerSpan_getsNoPp_butItsClientChildDoes() {
-        // First hop from a user: the SERVER span is a trace root (no remote parent). It still gets
-        // nothing — downstream propagation comes from the CLIENT child, which writes our pp itself.
         Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
 
         SamplingResult server = sampler.shouldSample(Context.root(), TRACE_ID, "GET /", SpanKind.SERVER,
@@ -278,9 +304,6 @@ class PinpointTraceStateSamplerTest {
 
     @Test
     void kafkaReceiveThenProcess_neitherConsumerSpanCarriesOurPp() {
-        // OTel Kafka instrumentation with receive telemetry: a root CONSUMER "receive" span, then a
-        // CONSUMER "process" span under it (local parent, producer only linked). The process span
-        // is what the collector stores as the entry span; it must not carry our identity.
         Sampler sampler = new PinpointTraceStateSampler(Sampler.alwaysOn(), "my-svc", "my-app", 1220);
 
         SamplingResult receive = sampler.shouldSample(Context.root(), TRACE_ID, "orders receive", SpanKind.CONSUMER,
@@ -293,7 +316,6 @@ class PinpointTraceStateSamplerTest {
                 Attributes.empty(), Collections.emptyList());
         assertThat(traceStateOf(process, receiveCtx).get("pp")).isNull();
 
-        // ...while a PRODUCER span issued while processing names us for the next hop.
         Context processCtx = localParent(traceStateOf(process, receiveCtx));
         SamplingResult producer = sampler.shouldSample(processCtx, TRACE_ID, "orders-out publish", SpanKind.PRODUCER,
                 Attributes.empty(), Collections.emptyList());

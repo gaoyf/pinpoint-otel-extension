@@ -112,6 +112,25 @@ the extension leaves the sampler alone and logs one INFO line; agent startup is 
   **caller's** injection. The callee's own extension matters when that service calls the next
   hop.
 
+### 1.7 Receiving requests from a native Pinpoint agent
+
+On an OpenTelemetry HTTP server that receives requests from a native Pinpoint agent, capture
+the native request headers so the extension can attach the caller tuple to the SERVER span:
+
+```sh
+-Dotel.instrumentation.http.server.capture-request-headers=Pinpoint-TraceID,Pinpoint-SpanID,Pinpoint-pSpanID
+```
+
+The HTTP instrumentation exposes them to the sampler as
+`http.request.header.pinpoint-traceid`, `http.request.header.pinpoint-spanid`, and
+`http.request.header.pinpoint-pspanid`. The extension copies a valid tuple to internal
+`pinpoint.native.*` span attributes without changing W3C trace context. This header-capture
+option is experimental in the OTel Java agent.
+
+This enables the collector-side reverse index only when the matching Pinpoint collector and Web
+changes are deployed as well. This path currently covers HTTP server instrumentations using the
+OTel HTTP semantic-convention extractor; gRPC metadata is not included.
+
 ## 2. Without the Java agent
 
 The extension jar is loaded through the agent's extension path, so an application that
