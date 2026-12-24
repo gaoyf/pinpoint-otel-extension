@@ -74,11 +74,15 @@ class NativeTraceContextTest {
                 headers("agent^1700000000000^17", "not-a-number", "2"))).isNull();
         assertThat(NativeTraceContext.fromHttpRequestAttributes(
                 headers("agent^1700000000000^17", "2", " "))).isNull();
-        assertThat(NativeTraceContext.fromHttpRequestAttributes(
-                headers("agent^1700000000000^17", "2", "3").toBuilder()
-                        .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-spanid"),
-                                Arrays.asList("2", "3"))
-                        .build())).isNull();
+        Attributes duplicateSpanId = Attributes.builder()
+                .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-traceid"),
+                        Collections.singletonList("agent^1700000000000^17"))
+                .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-spanid"),
+                        Arrays.asList("2", "3"))
+                .put(AttributeKey.stringArrayKey("http.request.header.pinpoint-pspanid"),
+                        Collections.singletonList("3"))
+                .build();
+        assertThat(NativeTraceContext.fromHttpRequestAttributes(duplicateSpanId)).isNull();
     }
 
     @Test
